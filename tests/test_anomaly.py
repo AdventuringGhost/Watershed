@@ -1,6 +1,6 @@
 # Unit tests for anomaly detection — uses mocked Anthropic client to avoid live API calls
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -10,7 +10,7 @@ from agent.config import Config
 
 @pytest.fixture
 def config():
-    return Config(anthropic_api_key="test-key", claude_model="claude-sonnet-4-6")
+    return Config(ANTHROPIC_API_KEY="test-key")
 
 
 @pytest.fixture
@@ -18,9 +18,14 @@ def detector(config):
     return AnomalyDetector(config)
 
 
-def _mock_response(anomalies: list) -> MagicMock:
+def _mock_response(anomaly: bool = False, severity: str = "none", diagnosis: str = "Normal readings") -> MagicMock:
     content = MagicMock()
-    content.text = json.dumps({"anomalies": anomalies})
+    content.text = json.dumps({
+        "anomaly": anomaly,
+        "severity": severity,
+        "diagnosis": diagnosis,
+        "recommendation": "",
+    })
     response = MagicMock()
     response.content = [content]
     return response
@@ -31,30 +36,35 @@ def _reading(device_id="dev-01", temperature=22.0, humidity=55.0):
             "temperature": temperature, "humidity": humidity, "pressure": 1013.0}
 
 
-def test_no_anomalies(detector):
-    with patch.object(detector._client.messages, "create", return_value=_mock_response([])):
-        result = detector.check_batch([_reading()])
-    assert result == []
+@pytest.mark.asyncio
+async def test_no_anomalies(detector):
+    with patch.object(detector._client.messages, "create", new=AsyncMock(return_value=_mock_response())):
+        result = await detector.analyze([_reading()])
+    assert result["anomaly"] is False
+    assert result["severity"] == "none"
 
 
-def test_detects_anomaly(detector):
-    anomaly = {"index": 0, "device_id": "dev-01", "reason": "temperature spike", "severity": "high"}
-    with patch.object(detector._client.messages, "create", return_value=_mock_response([anomaly])):
-        result = detector.check_batch([_reading(temperature=999.0)])
-    assert len(result) == 1
-    assert result[0]["severity"] == "high"
+@pytest.mark.asyncio
+async def test_detects_anomaly(detector):
+    response = _mock_response(anomaly=True, severity="high", diagnosis="temperature spike")
+    with patch.object(detector._client.messages, "create", new=AsyncMock(return_value=response)):
+        result = await detector.analyze([_reading(temperature=999.0)])
+    assert result["anomaly"] is True
+    assert result["severity"] == "high"
 
 
-def test_empty_batch_skips_api(detector):
-    with patch.object(detector._client.messages, "create") as mock_create:
-        result = detector.check_batch([])
+@pytest.mark.asyncio
+async def test_empty_batch_skips_api(detector):
+    with patch.object(detector._client.messages, "create", new_callable=AsyncMock) as mock_create:
+        result = await detector.analyze([])
     mock_create.assert_not_called()
-    assert result == []
+    assert result == {"anomaly": False, "severity": "none", "diagnosis": "No readings", "recommendation": ""}
 
 
-def test_malformed_response_returns_empty(detector):
+@pytest.mark.asyncio
+async def test_malformed_response_returns_empty(detector):
     bad_response = MagicMock()
     bad_response.content = [MagicMock(text="not valid json {{")]
-    with patch.object(detector._client.messages, "create", return_value=bad_response):
-        result = detector.check_batch([_reading()])
-    assert result == []
+    with patch.object(detector._client.messages, "create", new=AsyncMock(return_value=bad_response)):
+        result = await detector.analyze([_reading()])
+    assert result == {"anomaly": False, "severity": "none", "diagnosis": "Parse error", "recommendation": ""}
