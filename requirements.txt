@@ -1,0 +1,8 @@
+# Runtime dependencies for the Watershed edge agent
+anthropic>=0.40.0
+paho-mqtt>=2.0.0
+python-dotenv>=1.0.0
+
+# Dev / test
+pytest>=8.0.0
+pytest-cov>=5.0.0

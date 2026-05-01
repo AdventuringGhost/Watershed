@@ -1,0 +1,86 @@
+{
+  "__comment": "Grafana dashboard for Project Watershed — import via Dashboards > Import in the Grafana UI",
+  "title": "Watershed Telemetry",
+  "uid": "watershed-telemetry-v1",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "tags": ["watershed", "iot", "telemetry"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Temperature (°C)",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "rawSql": "SELECT time, measure_value::double AS temperature FROM \"watershed_telemetry\".\"readings\" WHERE measure_name = 'temperature' ORDER BY time DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "celsius", "color": { "mode": "palette-classic" } }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Humidity (%)",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "rawSql": "SELECT time, measure_value::double AS humidity FROM \"watershed_telemetry\".\"readings\" WHERE measure_name = 'humidity' ORDER BY time DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "percent", "min": 0, "max": 100 }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Pressure (hPa)",
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "rawSql": "SELECT time, measure_value::double AS pressure FROM \"watershed_telemetry\".\"readings\" WHERE measure_name = 'pressure' ORDER BY time DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "pressurehpa" }
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Active Devices",
+      "gridPos": { "x": 12, "y": 8, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(DISTINCT device_id) AS active_devices FROM \"watershed_telemetry\".\"readings\" WHERE time > ago(5m)"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Readings (Last Hour)",
+      "gridPos": { "x": 18, "y": 8, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS total FROM \"watershed_telemetry\".\"readings\" WHERE time > ago(1h)"
+        }
+      ]
+    }
+  ]
+}
