@@ -1,60 +1,58 @@
-# Entry point: wires collector → buffer → sync → anomaly detection into a continuous event loop
-import logging
-import signal
-import time
+import asyncio
 
+import structlog
+import structlog.dev
+import structlog.processors
 from dotenv import load_dotenv
 
 from agent.anomaly import AnomalyDetector
 from agent.buffer import Buffer
-from agent.collector import Collector
-from agent.config import load_config
-from agent.sync import Syncer
+from agent.collector import run as run_collector
+from agent.config import Config
+from agent.sync import run as run_sync
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
-logger = logging.getLogger(__name__)
+structlog.configure(
+    processors=[
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.dev.ConsoleRenderer(),
+    ]
+)
+log = structlog.get_logger()
 
 
-def main():
+async def _anomaly_loop(config: Config, detector: AnomalyDetector, queue: asyncio.Queue) -> None:
+    window: list[dict] = []
+    while True:
+        reading = await queue.get()
+        window.append(reading)
+        if len(window) >= config.ANOMALY_WINDOW:
+            result = await detector.analyze(window)
+            window.clear()
+            log.info("anomaly.result", **result)
+
+
+async def _main() -> None:
     load_dotenv()
-    config = load_config()
+    config = Config()
+    buffer = Buffer(config)
+    await buffer.init()
 
-    buffer = Buffer(config.db_path)
-    anomaly_detector = AnomalyDetector(config)
-    syncer = Syncer(config, buffer)
+    detector = AnomalyDetector(config)
+    queue: asyncio.Queue = asyncio.Queue()
 
-    def on_reading(reading: dict):
-        row_id = buffer.write(reading)
-        logger.debug("Buffered reading id=%d from %s", row_id, reading["device_id"])
-
-        # Run anomaly check when enough readings accumulate
-        if buffer.pending_count() % config.anomaly_batch_size == 0:
-            pending = buffer.get_unsynced(limit=config.anomaly_batch_size)
-            anomaly_detector.check_batch(pending)
-
-    collector = Collector(config, on_reading=on_reading)
-
-    shutdown = False
-
-    def _handle_signal(sig, frame):
-        nonlocal shutdown
-        logger.info("Shutdown signal received")
-        shutdown = True
-
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
-
-    collector.start()
-    logger.info("Watershed agent running — press Ctrl+C to stop")
-
+    log.info("watershed.starting", sync_interval=config.SYNC_INTERVAL, anomaly_window=config.ANOMALY_WINDOW)
     try:
-        while not shutdown:
-            syncer.sync_once()
-            time.sleep(config.sync_interval_seconds)
-    finally:
-        collector.stop()
-        logger.info("Watershed agent stopped")
+        await asyncio.gather(
+            run_collector(config, buffer, queue),
+            run_sync(config, buffer),
+            _anomaly_loop(config, detector, queue),
+        )
+    except asyncio.CancelledError:
+        log.info("watershed.stopped")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        asyncio.run(_main())
+    except KeyboardInterrupt:
+        pass

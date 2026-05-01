@@ -1,69 +1,53 @@
-# Probes connectivity, then drains the local buffer to AWS IoT Core over MQTT/TLS
-import json
-import logging
+import asyncio
 import socket
 import ssl
-import time
 
-import paho.mqtt.client as mqtt
+import aiomqtt
+import structlog
 
 from agent.buffer import Buffer
 from agent.config import Config
 
-logger = logging.getLogger(__name__)
+log = structlog.get_logger()
 
 
-def is_online(host: str, port: int, timeout: float = 2.0) -> bool:
+def _is_reachable(host: str, port: int, timeout: float = 3.0) -> bool:
+    if not host:
+        return False
     try:
-        socket.setdefaulttimeout(timeout)
-        socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect((host, port))
-        return True
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
     except OSError:
         return False
 
 
-class Syncer:
-    def __init__(self, config: Config, buffer: Buffer):
-        self._config = config
-        self._buffer = buffer
+async def run(config: Config, buffer: Buffer) -> None:
+    while True:
+        await asyncio.sleep(config.SYNC_INTERVAL)
 
-    def _build_aws_client(self) -> mqtt.Client:
-        client = mqtt.Client(client_id=self._config.aws_client_id)
+        if not _is_reachable(config.AWS_IOT_ENDPOINT, 8883):
+            pending = await buffer.count_unsynced()
+            log.info("sync.offline", buffered=pending)
+            continue
+
+        rows = await buffer.get_unsynced(limit=100)
+        if not rows:
+            continue
+
         tls_ctx = ssl.create_default_context()
-        tls_ctx.load_verify_locations(self._config.aws_ca_path)
-        tls_ctx.load_cert_chain(self._config.aws_cert_path, self._config.aws_key_path)
-        client.tls_set_context(tls_ctx)
-        return client
+        tls_ctx.load_verify_locations(config.AWS_IOT_CA)
+        tls_ctx.load_cert_chain(config.AWS_IOT_CERT, config.AWS_IOT_KEY)
 
-    def sync_once(self) -> int:
-        if not is_online(self._config.connectivity_check_host, self._config.connectivity_check_port):
-            pending = self._buffer.pending_count()
-            logger.info("Offline — %d readings buffered locally", pending)
-            return 0
-
-        unsynced = self._buffer.get_unsynced(limit=200)
-        if not unsynced:
-            return 0
-
-        client = self._build_aws_client()
         try:
-            client.connect(self._config.aws_iot_endpoint, self._config.aws_iot_port)
-            client.loop_start()
-            time.sleep(1)  # allow CONNACK
-
-            synced_ids = []
-            for row in unsynced:
-                result = client.publish(
-                    self._config.aws_iot_topic,
-                    payload=row["payload"],
-                    qos=1,
-                )
-                result.wait_for_publish(timeout=5)
-                synced_ids.append(row["id"])
-
-            self._buffer.mark_synced(synced_ids)
-            logger.info("Synced %d readings to AWS IoT Core", len(synced_ids))
-            return len(synced_ids)
-        finally:
-            client.loop_stop()
-            client.disconnect()
+            async with aiomqtt.Client(
+                hostname=config.AWS_IOT_ENDPOINT,
+                port=8883,
+                tls_context=tls_ctx,
+            ) as client:
+                for row in rows:
+                    await client.publish(config.AWS_IOT_TOPIC, payload=row["payload"], qos=1)
+            ids = [r["id"] for r in rows]
+            await buffer.mark_synced(ids)
+            log.info("sync.complete", count=len(ids))
+        except aiomqtt.MqttError as exc:
+            log.error("sync.failed", error=str(exc))

@@ -1,62 +1,47 @@
-# Uses Claude Sonnet to detect anomalies in batched telemetry readings
 import json
-import logging
 
 import anthropic
+import structlog
 
 from agent.config import Config
 
-logger = logging.getLogger(__name__)
+log = structlog.get_logger()
 
-_SYSTEM_PROMPT = """You are an IoT telemetry anomaly detector for Project Watershed.
-You receive batches of sensor readings (temperature, humidity, pressure) from edge devices.
-For each batch, identify any readings that are anomalous — out-of-range, sudden spikes,
-sensor faults, or statistically unusual relative to the batch.
-Respond with valid JSON only: {"anomalies": [{"index": <int>, "device_id": "<str>",
-"reason": "<str>", "severity": "low|medium|high"}]}
-If no anomalies are found, return {"anomalies": []}."""
+_SYSTEM = """\
+You are an IoT sensor anomaly detector for Project Watershed.
+Analyze a batch of sensor readings and identify whether the batch contains anomalies.
+Respond with valid JSON only — no markdown, no explanation outside the object:
+{
+  "anomaly": true|false,
+  "severity": "none"|"low"|"medium"|"high",
+  "diagnosis": "<concise description of what is wrong, or 'Normal readings'>",
+  "recommendation": "<actionable next step, or empty string>"
+}"""
 
 
 class AnomalyDetector:
-    def __init__(self, config: Config):
-        self._config = config
-        self._client = anthropic.Anthropic(api_key=config.anthropic_api_key)
+    def __init__(self, config: Config) -> None:
+        self._client = anthropic.AsyncAnthropic(api_key=config.ANTHROPIC_API_KEY)
 
-    def check_batch(self, readings: list[dict]) -> list[dict]:
+    async def analyze(self, readings: list[dict]) -> dict:
         if not readings:
-            return []
+            return {"anomaly": False, "severity": "none", "diagnosis": "No readings", "recommendation": ""}
 
-        payload = json.dumps(
-            [
-                {
-                    "index": i,
-                    "device_id": r.get("device_id"),
-                    "timestamp": r.get("timestamp"),
-                    "temperature": r.get("temperature"),
-                    "humidity": r.get("humidity"),
-                    "pressure": r.get("pressure"),
-                }
-                for i, r in enumerate(readings)
-            ],
-            indent=2,
-        )
-
-        response = self._client.messages.create(
-            model=self._config.claude_model,
-            max_tokens=1024,
+        response = await self._client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=512,
             system=[
-                # Cache the stable system prompt across repeated calls to reduce API cost
-                {"type": "text", "text": _SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": _SYSTEM, "cache_control": {"type": "ephemeral"}},
             ],
-            messages=[{"role": "user", "content": payload}],
+            messages=[{"role": "user", "content": json.dumps(readings, default=str)}],
         )
 
         try:
             result = json.loads(response.content[0].text)
-            anomalies = result.get("anomalies", [])
-            if anomalies:
-                logger.warning("Claude flagged %d anomalie(s): %s", len(anomalies), anomalies)
-            return anomalies
-        except (json.JSONDecodeError, IndexError, KeyError) as exc:
-            logger.error("Failed to parse Claude response: %s", exc)
-            return []
+        except (json.JSONDecodeError, IndexError):
+            log.error("anomaly.parse_error")
+            return {"anomaly": False, "severity": "none", "diagnosis": "Parse error", "recommendation": ""}
+
+        if result.get("anomaly"):
+            log.warning("anomaly.detected", severity=result.get("severity"), diagnosis=result.get("diagnosis"))
+        return result
